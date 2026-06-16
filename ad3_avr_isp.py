@@ -2,48 +2,57 @@
 """
 ad3_avr_isp.py
 
-Analog Discovery 3 as a classic AVR ISP programmer.
+Classic AVR ISP programmer implemented with a Digilent Analog Discovery 3.
 
-This is based on the known-good ATmega168A AD3 mapping you validated:
+The script bit-bangs the standard AVR ISP interface with AD3 DigitalIO and can
+optionally power the target from the AD3 programmable supplies. The programming
+engine is table-driven: device entries define signature bytes, flash size, page
+size, and EEPROM size while the ISP transaction layer stays the same.
+
+Default AD3 wiring:
 
     AD3 DIO0 -> AVR RESET
     AD3 DIO1 -> AVR SCK
     AD3 DIO4 -> AVR MOSI
     AD3 DIO3 <- AVR MISO
+    AD3 GND  -> target GND
+    AD3 V+   -> target VCC, if target power is enabled
 
-Defaults are kept exactly as your working setup, but pins are now configurable.
+ATmega168A DIP example:
 
-Known-good ATmega168A DIP wiring:
+    AD3 DIO0 -> RESET / pin 1
+    AD3 DIO1 -> SCK   / PB5 / pin 19
+    AD3 DIO4 -> MOSI  / PB3 / pin 17
+    AD3 DIO3 <- MISO  / PB4 / pin 18
+    AD3 V+   -> VCC and AVCC
+    AD3 GND  -> GND
 
-    AD3 DIO0 -> ATmega RESET / pin 1
-    AD3 DIO1 -> ATmega SCK   / PB5 / pin 19
-    AD3 DIO4 -> ATmega MOSI  / PB3 / pin 17
-    AD3 DIO3 <- ATmega MISO  / PB4 / pin 18
+ATtiny84A DIP example:
 
-Power:
-    AD3 V+  -> AVR VCC/AVCC, usually +3.3 V by default
-    AD3 V-  -> optional negative rail for your mixed-signal breadboard, -3.3 V by default
-    AD3 GND -> common ground
+    AD3 DIO0 -> RESET / PB3 / pin 4
+    AD3 DIO1 -> SCK   / PA4 / pin 9
+    AD3 DIO4 -> MOSI  / PA6 / pin 7
+    AD3 DIO3 <- MISO  / PA5 / pin 8
+    AD3 V+   -> VCC / pin 1
+    AD3 GND  -> GND / pin 14
 
-For plain AVR ISP targets, V- can be left unconnected. If the target board is already
-powered externally, use --no-target-power and connect AD3 GND to target GND.
+For targets that are already powered, use --no-target-power and connect the AD3
+ground to the target ground. The default pin mapping matches the original tested
+breadboard setup, but all ISP pins can be reassigned from the command line.
 
 Examples:
 
-    # Read signature only
+    # Read signature only and auto-detect the device
     python ad3_avr_isp.py
 
-    # Flash with defaults / auto-detect
+    # Flash an Intel HEX file using the auto-detected device parameters
     python ad3_avr_isp.py firmware.hex
 
-    # Flash ATtiny84 using the same AD3 DIO pins but different target wiring
-    python ad3_avr_isp.py tiny84_blink.hex --device attiny84
+    # Flash an ATtiny84A and disable the unused negative supply rail
+    python ad3_avr_isp.py tiny84_blink.hex --device attiny84 --disable-vminus
 
-    # Use alternate AD3 DIO pins
-    python ad3_avr_isp.py firmware.hex --pin-reset 0 --pin-sck 1 --pin-miso 3 --pin-mosi 4
-
-    # Use external target power, for example a USB-powered ATmega328P dev board
-    python ad3_avr_isp.py firmware.hex --no-target-power
+    # Use an externally powered target, such as a USB-powered ATmega328P board
+    python ad3_avr_isp.py firmware.hex --device atmega328p --no-target-power
 """
 
 import argparse
@@ -64,12 +73,12 @@ DEFAULT_PIN_SCK   = 1
 DEFAULT_PIN_MISO  = 3
 DEFAULT_PIN_MOSI  = 4
 
-PIN_CS = 5  # not used for ISP flashing; kept only as a reminder from the old breadboard setup.
+PIN_CS = 5  # reserved by some older test fixtures; not used by ISP flashing.
 
 DEFAULT_VPLUS  = 3.3
 DEFAULT_VMINUS = -3.3
 
-DEFAULT_BIT_HALF_PERIOD_S = 100e-6  # very safe for a 1 MHz AVR clock
+DEFAULT_BIT_HALF_PERIOD_S = 100e-6  # conservative default for low-clock targets
 
 
 # ------------------------------------------------------------
@@ -77,7 +86,7 @@ DEFAULT_BIT_HALF_PERIOD_S = 100e-6  # very safe for a 1 MHz AVR clock
 # ------------------------------------------------------------
 
 AVR_DEVICES = {
-    # Your known-good target.
+    # Baseline tested target.
     "atmega168a": {
         "name": "ATmega168 / ATmega168A",
         "signatures": [(0x1E, 0x94, 0x06)],
@@ -86,7 +95,7 @@ AVR_DEVICES = {
         "eeprom_bytes": 512,
     },
 
-    # Alias for the same signature/device parameters.
+    # Alias for the same device parameters.
     "atmega168": {
         "name": "ATmega168 / ATmega168A",
         "signatures": [(0x1E, 0x94, 0x06)],
@@ -95,7 +104,7 @@ AVR_DEVICES = {
         "eeprom_bytes": 512,
     },
 
-    # Common Arduino-era family.
+    # Common ATmega family variants.
     "atmega168p": {
         "name": "ATmega168P / ATmega168PA",
         "signatures": [(0x1E, 0x94, 0x0B)],
@@ -120,7 +129,7 @@ AVR_DEVICES = {
         "eeprom_bytes": 1024,
     },
 
-    # Useful small classic-ISP test target.
+    # Small classic-ISP test target with a different page size.
     "attiny84": {
         "name": "ATtiny84 / ATtiny84A",
         "signatures": [(0x1E, 0x93, 0x0C)],
@@ -129,7 +138,7 @@ AVR_DEVICES = {
         "eeprom_bytes": 512,
     },
 
-    # Alias.
+    # Alias entry.
     "attiny84a": {
         "name": "ATtiny84 / ATtiny84A",
         "signatures": [(0x1E, 0x93, 0x0C)],
@@ -274,8 +283,8 @@ def enable_ad3_supplies(dwf, hdwf, vplus=3.3, vminus=-3.3, enable_vminus=True):
         V+ = vplus
         V- = vminus, if enable_vminus is True
 
-    For plain AVR ISP, V- can be left unconnected or disabled. It is kept enabled
-    by default to match the user's waveform-generator breadboard setup.
+    For plain AVR ISP targets, V- can be left unconnected or disabled. It remains
+    available for mixed-signal breadboards that need the negative AD3 rail.
     """
 
     if enable_vminus:
@@ -759,7 +768,7 @@ def main():
         "--bit-half-us",
         type=float,
         default=DEFAULT_BIT_HALF_PERIOD_S * 1e6,
-        help="Bit-banged SPI half-period in microseconds. Default 100 us, intentionally slow/safe.",
+        help="Bit-banged SPI half-period in microseconds. Default 100 us, conservative.",
     )
 
     parser.add_argument(
@@ -794,7 +803,7 @@ def main():
     parser.add_argument(
         "--no-hold",
         action="store_true",
-        help="Exit after flashing. AD3 supplies will probably turn off when the device closes.",
+        help="Exit after flashing. AD3 supplies are disabled when the device is closed.",
     )
 
     args = parser.parse_args()
@@ -929,7 +938,7 @@ def main():
         print("Flash complete.")
         print("RESET is released. Target should be running.")
         if not args.no_target_power:
-            print("AD3 supplies should still be enabled.")
+            print("AD3 supplies remain enabled until cleanup or process exit.")
 
         if not args.no_target_power:
             analogio_status_report(dwf, hdwf)
@@ -946,7 +955,7 @@ def main():
         print("\nInterrupted.")
 
     finally:
-        print("Closing AD3 now. Supplies may turn off.")
+        print("Closing AD3. Supplies will be released by the WaveForms device handle.")
 
         try:
             dwf.FDwfDeviceClose(hdwf)
