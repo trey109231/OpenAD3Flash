@@ -180,29 +180,6 @@ VPP enable on  -> MCLR/VPP around 12 V
 
 For AVR ISP programming, make sure the target is not being powered by two supplies at once. If using a development board that is already powered over USB, either disable AD3 target power or be very deliberate about how the supplies are connected.
 
-## Repository layout
-
-Suggested layout:
-
-```text
-OpenAD3Flash/
-├─ README.md
-├─ avr/
-│  └─ ad3_avr_isp_device_table.py
-├─ pic16/
-│  └─ pic16f84a_ad3_programmer.py
-├─ examples/
-│  ├─ attiny84_nop_loop.hex
-│  ├─ button_timer.hex
-│  └─ dusty_pic_original_dump.txt
-└─ docs/
-   ├─ avr_wiring.md
-   ├─ pic16f84a_wiring.md
-   └─ vpp_switch.md
-```
-
-The scripts can also be kept in the root for now if you want to keep the repo simple.
-
 ## Tested hardware
 
 ### AVR
